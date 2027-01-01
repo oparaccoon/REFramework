@@ -1393,6 +1393,7 @@ void D3D12Hook::hook_impl() {
 
     auto& present_fn = s_swapchain_vtable[8]; // Present
     m_present_hook = std::make_unique<PointerHook>(&present_fn, &D3D12Hook::present);
+    s_original_present = m_present_hook->get_original<void*>();
 
     const auto original_present = m_present_hook->get_original<decltype(D3D12Hook::present)*>();
 
@@ -1470,6 +1471,25 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
         std::this_thread::yield();
     }
 
+    HWND swapchain_wnd{nullptr};
+    if (swap_chain != nullptr) {
+        swap_chain->GetHwnd(&swapchain_wnd);
+    }
+
+    // A Present for another window (an overlay's, an in-process VR runtime's preview window) reaches this hook in phase 1,
+    // through the vtable all swap chains of the class share. It goes to the original without the lock, because its caller
+    // may hold locks of its own that a reset holding the lock waits for (OpenXR::sync_mtx in VR::on_device_reset).
+    const auto game_wnd = g_framework->get_window();
+
+    // Fork merge note: only take this shortcut for an object that still uses the shared vtable phase 1 hooked, so
+    // s_original_present is the function that object's class had in slot 8. Instance-hooked and XeFG swap chains have
+    // another vtable and keep going through the locked paths below, as before.
+    if (game_wnd != nullptr && swapchain_wnd != game_wnd && swap_chain != nullptr
+        && s_original_present != nullptr && s_swapchain_vtable != nullptr
+        && *(void***)swap_chain == s_swapchain_vtable) {
+        return ((decltype(D3D12Hook::present)*)s_original_present)(swap_chain, sync_interval, flags, r9);
+    }
+
     std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
 
     using PresentFn = decltype(D3D12Hook::present)*;
@@ -1518,9 +1538,6 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
     } else {
         present_fn = d3d12->m_swapchain_hook->get_method<decltype(D3D12Hook::present)*>(8);
     }
-
-    HWND swapchain_wnd{nullptr};
-    swap_chain->GetHwnd(&swapchain_wnd);
 
     const auto present_entry_time = std::chrono::steady_clock::now();
     const auto present_call = d3d12->m_present_entry_count.fetch_add(1, std::memory_order_relaxed) + 1;

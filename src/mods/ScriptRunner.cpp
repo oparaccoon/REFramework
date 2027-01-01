@@ -196,7 +196,11 @@ ScriptState::ScriptState(const ScriptState::GarbageCollectionData& gc_data,bool 
         "normalized", [](Vector2f& v) { return glm::normalize(v); },
         sol::meta_function::addition, [](Vector2f& lhs, Vector2f& rhs) { return lhs + rhs; },
         sol::meta_function::subtraction, [](Vector2f& lhs, Vector2f& rhs) { return lhs - rhs; },
-        sol::meta_function::multiplication, [](Vector2f& lhs, float scalar) { return lhs * scalar; },
+        // __mul also fires for scalar * vector, with the operands swapped; a single (vector, float) signature bound
+        // the number as the vector (crash inside the binding) and a vector as the scalar (0).
+        sol::meta_function::multiplication, sol::overload(
+            [](Vector2f& lhs, float scalar) { return lhs * scalar; },
+            [](float scalar, Vector2f& rhs) { return rhs * scalar; }),
         "to_vec3", [](Vector2f& v) { return Vector3f{v.x, v.y, 0.0f}; },
         "to_vec4", [](Vector2f& v) { return Vector4f{v.x, v.y, 0.0f, 0.0f}; });
 
@@ -217,7 +221,9 @@ ScriptState::ScriptState(const ScriptState::GarbageCollectionData& gc_data,bool 
         "lerp", [](Vector3f& v1, Vector3f& v2, float t) { return glm::lerp(v1, v2, t); },
         sol::meta_function::addition, [](Vector3f& lhs, Vector3f& rhs) { return lhs + rhs; },
         sol::meta_function::subtraction, [](Vector3f& lhs, Vector3f& rhs) { return lhs - rhs; },
-        sol::meta_function::multiplication, [](Vector3f& lhs, float scalar) { return lhs * scalar; },
+        sol::meta_function::multiplication, sol::overload(
+            [](Vector3f& lhs, float scalar) { return lhs * scalar; },
+            [](float scalar, Vector3f& rhs) { return rhs * scalar; }),
         "to_vec2", [](Vector3f& v) { return Vector2f{v.x, v.y}; },
         "to_vec4", [](Vector3f& v) { return Vector4f{v.x, v.y, v.z, 0.0f}; },
         "to_mat", [](Vector3f& v) { return glm::rowMajor4(glm::lookAtLH(Vector3f{0.0f, 0.0f, 0.0f}, v, Vector3f{0.0f, 1.0f, 0.0f})); },
@@ -245,7 +251,9 @@ ScriptState::ScriptState(const ScriptState::GarbageCollectionData& gc_data,bool 
         "lerp", [](Vector4f& v1, Vector4f& v2, float t) { return glm::lerp(v1, v2, t); },
         sol::meta_function::addition, [](Vector4f& lhs, Vector4f& rhs) { return lhs + rhs; },
         sol::meta_function::subtraction, [](Vector4f& lhs, Vector4f& rhs) { return lhs - rhs; },
-        sol::meta_function::multiplication, [](Vector4f& lhs, float scalar) { return lhs * scalar; },
+        sol::meta_function::multiplication, sol::overload(
+            [](Vector4f& lhs, float scalar) { return lhs * scalar; },
+            [](float scalar, Vector4f& rhs) { return rhs * scalar; }),
         "to_vec2", [](Vector4f& v) { return Vector2f{v.x, v.y}; },
         "to_vec3", [](Vector4f& v) { return Vector3f{v.x, v.y, v.z}; },
         "to_mat", [](Vector4f& v) { return glm::rowMajor4(glm::lookAtLH(Vector3f{0.0f, 0.0f, 0.0f}, Vector3f{v.x, v.y, v.z}, Vector3f{0.0f, 1.0f, 0.0f})); },
@@ -289,13 +297,17 @@ ScriptState::ScriptState(const ScriptState::GarbageCollectionData& gc_data,bool 
 
             const auto index = index_obj.as<int>();
 
-            if (index >= 4) {
+            if (index < 0 || index >= 4) {
                 return sol::make_object(s, sol::lua_nil);
             }
 
             return sol::make_object(s, &lhs[index]);
         },
         sol::meta_function::new_index, [](Matrix4x4f& lhs, int index, Vector4f& rhs) {
+            if (index < 0 || index >= 4) {
+                throw sol::error("Matrix4x4f index out of range (0-3)");
+            }
+
             lhs[index] = rhs;
         }
     );
@@ -337,13 +349,17 @@ ScriptState::ScriptState(const ScriptState::GarbageCollectionData& gc_data,bool 
 
             const auto index = index_obj.as<int>();
 
-            if (index >= 4) {
+            if (index < 0 || index >= 4) {
                 return sol::make_object(s, sol::lua_nil);
             }
 
             return sol::make_object(s, lhs[index]);
         },
         sol::meta_function::new_index, [](glm::quat& lhs, int index, float rhs) {
+            if (index < 0 || index >= 4) {
+                throw sol::error("Quaternion index out of range (0-3)");
+            }
+
             lhs[index] = rhs;
         }
     );
@@ -558,6 +574,9 @@ void ScriptState::on_update_transform(RETransform* transform) {
         }
         if (m_on_update_transform_fns.find(transform) != m_on_update_transform_fns.end()) {
             std::scoped_lock _{m_execution_mutex};
+            // Transform updates run on the engine's worker threads, outside its update scopes; as in
+            // on_pre_application_entry, the callback runs inside an engine frame (#1910).
+            sdk::VMContext::ScopedManagedFrame managed_frame{};
             handle_protected_result(m_on_update_transform_fns[transform](transform));
         }
     } catch (const std::exception& e) {
@@ -577,6 +596,10 @@ void ScriptState::on_pre_application_entry(size_t hash) {
 
         if (range.first != range.second) {
             std::scoped_lock _{ m_execution_mutex };
+            // Application entries run on the game thread outside the engine's update scopes. The callbacks run inside
+            // an engine frame, as engine callbacks do, so the engine defers last releases to the frame's end instead of
+            // destroying objects (and their local pages) at once (#1910).
+            sdk::VMContext::ScopedManagedFrame managed_frame{};
 
             // Collect callbacks that requested to be removed so we can erase them after iterating.
             std::vector<sol::protected_function> to_remove{};
@@ -613,6 +636,8 @@ void ScriptState::on_application_entry(size_t hash) {
 
             if (range.first != range.second) {
                 std::scoped_lock _{ m_execution_mutex };
+                // As in on_pre_application_entry (#1910).
+                sdk::VMContext::ScopedManagedFrame managed_frame{};
 
                 // Collect callbacks that requested to be removed so we can erase them after iterating.
                 std::vector<sol::protected_function> to_remove{};
@@ -672,6 +697,12 @@ void ScriptState::on_application_entry(size_t hash) {
                 break;
         };
     }
+
+    // After the GC step, so wrappers it freed are found in this frame's scan.
+    if (hash == "EndRendering"_fnv) {
+        std::scoped_lock _{ m_execution_mutex };
+        bindings::scan_wrapper_references(m_lua);
+    }
 }
 
 bool ScriptState::on_pre_gui_draw_element(REComponent* gui_element, void* context) {
@@ -681,6 +712,15 @@ bool ScriptState::on_pre_gui_draw_element(REComponent* gui_element, void* contex
         std::scoped_lock _{ m_execution_mutex };
 
         auto guard = m_pre_gui_draw_element_fns.acquire_iteration();
+        // GUI elements are drawn on the game thread and the engine's worker threads, outside its update scopes; as in
+        // on_pre_application_entry, the callbacks run inside an engine frame (#1910). Only when there are callbacks:
+        // this runs for every element.
+        std::optional<sdk::VMContext::ScopedManagedFrame> managed_frame{};
+
+        if (!m_pre_gui_draw_element_fns.empty()) {
+            managed_frame.emplace();
+        }
+
         for (auto& fn : m_pre_gui_draw_element_fns.get()) {
             if (auto result = handle_protected_result(fn(gui_element, context)); result.valid()) {
                 auto result_obj = result.get<sol::object>();
@@ -708,6 +748,13 @@ void ScriptState::on_gui_draw_element(REComponent* gui_element, void* context) {
         std::scoped_lock _{ m_execution_mutex };
 
         auto guard = m_gui_draw_element_fns.acquire_iteration();
+        // As in on_pre_gui_draw_element (#1910).
+        std::optional<sdk::VMContext::ScopedManagedFrame> managed_frame{};
+
+        if (!m_gui_draw_element_fns.empty()) {
+            managed_frame.emplace();
+        }
+
         for (auto& fn : m_gui_draw_element_fns.get()) {
             auto result = handle_protected_result(fn(gui_element, context));
 
@@ -1517,6 +1564,15 @@ void ScriptRunner::reset_scripts() {
         auto&& path = entry.path();
 
         if (path.has_extension() && path.extension() == ".lua") {
+            // Scripts are run and listed by their ANSI code page names; path::string() throws for a name that has no
+            // mapping there, which crashed the game here (#1916). Such a script can't be loaded: skip it.
+            try {
+                (void)path.string();
+            } catch (const std::system_error&) {
+                spdlog::error("[ScriptRunner] Skipping {}: its name has characters the ANSI code page can't represent", utility::narrow(path.wstring()));
+                continue;
+            }
+
             if (!m_loaded_scripts_map.contains(path.filename().string())) {
                 m_loaded_scripts_map.emplace(path.filename().string(), true);
             }

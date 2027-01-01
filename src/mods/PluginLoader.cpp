@@ -217,11 +217,12 @@ REFrameworkTDBTypeDefinition g_type_definition_data {
     [](REFrameworkTypeDefinitionHandle tdef, char* out, unsigned int size, unsigned int* out_len) {
         auto full_name = RETYPEDEF(tdef)->get_full_name();
 
-        if (full_name.size() > size) {
+        // The output is a C string: it needs room for the terminator.
+        if (full_name.size() >= size) {
             return REFRAMEWORK_ERROR_OUT_TOO_SMALL;
         }
 
-        memcpy(out, full_name.c_str(), full_name.size());
+        memcpy(out, full_name.c_str(), full_name.size() + 1);
 
         if (out_len != nullptr) {
             *out_len = full_name.size();
@@ -255,6 +256,10 @@ REFrameworkTDBTypeDefinition g_type_definition_data {
         auto methods = RETYPEDEF(tdef)->get_methods();
 
         if (methods.size() == 0) {
+            if (out_len != nullptr) {
+                *out_len = 0;
+            }
+
             return REFRAMEWORK_ERROR_NONE;
         }
 
@@ -277,6 +282,10 @@ REFrameworkTDBTypeDefinition g_type_definition_data {
         auto fields = RETYPEDEF(tdef)->get_fields();
 
         if (fields.size() == 0) {
+            if (out_len != nullptr) {
+                *out_len = 0;
+            }
+
             return REFRAMEWORK_ERROR_NONE;
         }
 
@@ -339,6 +348,10 @@ REFrameworkTDBMethod g_tdb_method_data {
         const auto num_params = REMETHOD(method)->get_num_params();
         
         if (REMETHOD(method)->get_num_params() == 0) {
+            if (out_len != nullptr) {
+                *out_len = 0;
+            }
+
             return REFRAMEWORK_ERROR_NONE;
         }
 
@@ -365,7 +378,24 @@ REFrameworkTDBMethod g_tdb_method_data {
     [](REFrameworkMethodHandle method) { return REMETHOD(method)->is_static(); },
     [](REFrameworkMethodHandle method) { return REMETHOD(method)->get_flags(); },
     [](REFrameworkMethodHandle method) { return REMETHOD(method)->get_impl_flags(); },
-    [](REFrameworkMethodHandle method) { return REMETHOD(method)->get_invoke_id(); }
+    [](REFrameworkMethodHandle method) { return REMETHOD(method)->get_invoke_id(); },
+    [](REFrameworkMethodHandle method, unsigned char* out, unsigned int out_size, unsigned int* out_len) {
+        const auto modifiers = REMETHOD(method)->get_param_modifiers();
+
+        if (modifiers.size() > out_size) {
+            return REFRAMEWORK_ERROR_OUT_TOO_SMALL;
+        }
+
+        for (size_t i = 0; i < modifiers.size(); ++i) {
+            out[i] = (unsigned char)modifiers[i];
+        }
+
+        if (out_len != nullptr) {
+            *out_len = (unsigned int)modifiers.size();
+        }
+
+        return REFRAMEWORK_ERROR_NONE;
+    }
 };
 
 #define REFIELD(var) ((sdk::REField*)(var))
@@ -443,7 +473,10 @@ REFrameworkManagedObject g_managed_object_data {
     [](REFrameworkManagedObjectHandle obj) { REMANAGEDOBJECT(obj)->release(); },
     [](REFrameworkManagedObjectHandle obj) { return (REFrameworkTypeDefinitionHandle)REMANAGEDOBJECT(obj)->get_type_definition(); },
     [](void* potential_obj) { return REManagedObject::is_managed_object(potential_obj); },
-    [](REFrameworkManagedObjectHandle obj) { return REMANAGEDOBJECT(obj)->get_ref_count(); },
+    // get_ref_count: without a last release REFramework still owes the engine (REManagedObject::release), so it reads
+    // 0 right after the last release (see get_visible_ref_count). C#'s GetReferenceCount and its local/global checks
+    // read this too.
+    [](REFrameworkManagedObjectHandle obj) { return REMANAGEDOBJECT(obj)->get_visible_ref_count(); },
     [](REFrameworkManagedObjectHandle obj) { return REMANAGEDOBJECT(obj)->get_size(); },
     [](REFrameworkManagedObjectHandle obj) { return (unsigned int)REMANAGEDOBJECT(obj)->get_vm_type(); },
     [](REFrameworkManagedObjectHandle obj) { return (REFrameworkTypeInfoHandle)REMANAGEDOBJECT(obj)->get_type(); },
@@ -535,12 +568,36 @@ REFrameworkTypeInfo g_type_info_data {
 
 #define VMCONTEXT(var) ((sdk::VMContext*)var)
 
+REFrameworkResult to_plugin_result(sdk::VMContext::ManagedFrameResult result) {
+    using R = sdk::VMContext::ManagedFrameResult;
+
+    switch (result) {
+    case R::Opened:
+    case R::Ended:
+        return REFRAMEWORK_ERROR_NONE;
+    case R::NotAvailable:
+        return REFRAMEWORK_ERROR_NOT_AVAILABLE;
+    case R::OtherThread:
+        return REFRAMEWORK_ERROR_WRONG_THREAD;
+    case R::NoBegin:
+        return REFRAMEWORK_ERROR_NO_FRAME;
+    }
+
+    return REFRAMEWORK_ERROR_UNKNOWN;
+}
+
 REFrameworkVMContext g_vm_context_data {
     // has exception
     [](REFrameworkVMContextHandle ctx) { return VMCONTEXT(ctx)->unkPtr->unkPtr != nullptr; },
     [](REFrameworkVMContextHandle ctx) { VMCONTEXT(ctx)->unhandled_exception(); },
     [](REFrameworkVMContextHandle ctx) { VMCONTEXT(ctx)->local_frame_gc(); },
     [](REFrameworkVMContextHandle ctx, int32_t old) { VMCONTEXT(ctx)->cleanup_after_exception(old); },
+    [](REFrameworkVMContextHandle ctx) -> REFrameworkResult {
+        return to_plugin_result(VMCONTEXT(ctx)->begin_managed_frame());
+    },
+    [](REFrameworkVMContextHandle ctx) -> REFrameworkResult {
+        return to_plugin_result(VMCONTEXT(ctx)->end_managed_frame());
+    },
 };
 
 #define REFLMETHOD(var) ((::FunctionDescriptor*)var)
@@ -579,6 +636,8 @@ REFrameworkModule g_tdb_module_data {
     .get_types = [](REFrameworkModuleHandle mod) { return (uint32_t*)RE_MODULE(mod)->get_types().data(); },
     .get_num_methods = [](REFrameworkModuleHandle mod) -> uint32_t  { return RE_MODULE(mod)->get_methods().size(); },
     .get_methods = [](REFrameworkModuleHandle mod) { return (uint32_t*)RE_MODULE(mod)->get_methods().data(); },
+    .get_num_instantiated_methods = [](REFrameworkModuleHandle mod) -> uint32_t { return RE_MODULE(mod)->get_instantiated_methods().size(); },
+    .get_instantiated_methods = [](REFrameworkModuleHandle mod) { return (uint32_t*)RE_MODULE(mod)->get_instantiated_methods().data(); },
     .get_num_member_references = [](REFrameworkModuleHandle mod) -> uint32_t  { return RE_MODULE(mod)->get_member_references().size(); },
     .get_member_references = [](REFrameworkModuleHandle mod) { return (uint32_t*)RE_MODULE(mod)->get_member_references().data(); },
 };
@@ -660,6 +719,16 @@ void PluginLoader::early_init() try {
         auto&& path = entry.path();
 
         if (path.has_extension() && path.extension() == ".dll") {
+            // Plugins are logged and kept by their ANSI code page names; path::string() throws for a name that has no
+            // mapping there, which ended plugin loading here (#1916). Skip such a plugin and load the others.
+            try {
+                (void)path.string();
+            } catch (const std::system_error&) {
+                spdlog::error("[PluginLoader] Skipping {}: its name has characters the ANSI code page can't represent", utility::narrow(path.wstring()));
+                m_plugin_load_errors.emplace(utility::narrow(path.stem().wstring()), "Not loaded: its name has characters the ANSI code page can't represent");
+                continue;
+            }
+
             auto module = LoadLibraryW(path.operator std::wstring().c_str());
 
             if (module == nullptr) {
@@ -825,7 +894,7 @@ void PluginLoader::on_draw_ui() {
             ImGui::Text("Loaded plugins:");
 
             for (auto&& [name, _] : m_plugins) {
-                ImGui::Text(name.c_str());
+                ImGui::TextUnformatted(name.c_str());
             }
         } else {
             ImGui::Text("No plugins loaded.");
